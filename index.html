@@ -1,0 +1,519 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getFirestore, 
+  collection, 
+  addDoc, 
+  deleteDoc, 
+  doc, 
+  onSnapshot, 
+  query, 
+  serverTimestamp 
+} from 'firebase/firestore';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken, 
+  onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  Send, 
+  Cpu, 
+  ChevronRight, 
+  ShieldCheck, 
+  MessageCircle, 
+  LayoutDashboard, 
+  Clock, 
+  Sparkles, 
+  Mic, 
+  ArrowRight,
+  User,
+  Lock,
+  LogOut,
+  Trash2
+} from 'lucide-react';
+
+// --- Firebase 配置 ---
+// 提示：部署到 Vercel 时，请在环境变量中设置这些值
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'smart-campus-v7';
+const apiKey = ""; // 运行时由环境提供
+
+const LOCATIONS = ["教室", "卫生间", "走廊", "楼梯", "功能室", "操场", "空中菜园", "其他地方"];
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [currentUserInfo, setCurrentUserInfo] = useState(null);
+  const [reports, setReports] = useState([]);
+  const [selectedLoc, setSelectedLoc] = useState("教室");
+  const [customLoc, setCustomLoc] = useState("");
+  const [reportContent, setReportContent] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [currentTime, setCurrentTime] = useState(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+  
+  // 登录状态
+  const [loginId, setLoginId] = useState("");
+  const [loginPwd, setLoginPwd] = useState("");
+  const [loginError, setLoginError] = useState("");
+
+  // AI 状态
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [aiInsight, setAiInsight] = useState("");
+  const [chatMessages, setChatMessages] = useState([
+    { role: 'ai', text: '您好！我是校园智能助手。关于报送流程、校园设施或后勤服务，您可以随时问我。' }
+  ]);
+  const [chatInput, setChatInput] = useState("");
+  const [isAiTyping, setIsAiTyping] = useState(false);
+
+  const chatEndRef = useRef(null);
+
+  // 1. 初始化 Auth
+  useEffect(() => {
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      // 尝试从本地恢复登录信息
+      const saved = localStorage.getItem('campus_user_session_v7');
+      if (saved) setCurrentUserInfo(JSON.parse(saved));
+    });
+
+    const timer = setInterval(() => {
+      setCurrentTime(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+    }, 1000);
+
+    return () => {
+      unsubscribe();
+      clearInterval(timer);
+    };
+  }, []);
+
+  // 2. 监听数据 (仅当用户登录后)
+  useEffect(() => {
+    if (!user) return;
+    const reportsRef = collection(db, 'artifacts', appId, 'public', 'data', 'reports');
+    const unsubscribe = onSnapshot(query(reportsRef), (snapshot) => {
+      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      // 按时间排序
+      const sorted = data.sort((a, b) => (b.timestamp?.toMillis() || 0) - (a.timestamp?.toMillis() || 0));
+      setReports(sorted);
+    }, (err) => console.error(err));
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // 3. 自动滚动聊天
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [chatMessages, isAiTyping]);
+
+  // --- 处理函数 ---
+
+  const handleLogin = (e) => {
+    e.preventDefault();
+    setLoginError("");
+    const id = loginId.trim();
+    const pwd = loginPwd.trim();
+
+    if (pwd !== '123456') {
+      setLoginError("身份校验失败，请检查账号或密码");
+      return;
+    }
+
+    let role = "";
+    if (id === '000') {
+      role = 'teacher';
+    } else {
+      const idNum = parseInt(id);
+      if (idNum >= 1 && idNum <= 70) {
+        role = 'student';
+      } else {
+        setLoginError("未查询到用户信息");
+        return;
+      }
+    }
+
+    const info = { id, role };
+    setCurrentUserInfo(info);
+    localStorage.setItem('campus_user_session_v7', JSON.stringify(info));
+  };
+
+  const handleLogout = () => {
+    setCurrentUserInfo(null);
+    localStorage.removeItem('campus_user_session_v7');
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!reportContent || !user) return;
+    setIsSubmitting(true);
+    try {
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'reports'), {
+        location: selectedLoc === "其他地方" ? customLoc || "未指定位置" : selectedLoc,
+        content: reportContent,
+        authorId: currentUserInfo.id,
+        authorRole: currentUserInfo.role,
+        timestamp: serverTimestamp(),
+      });
+      setReportContent("");
+      setCustomLoc("");
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleDelete = async (reportId, authorId) => {
+    // 老师可以删所有，学生只能删自己的
+    if (currentUserInfo.role === 'teacher' || currentUserInfo.id === authorId) {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'reports', reportId));
+    }
+  };
+
+  const handleChat = async (e) => {
+    e.preventDefault();
+    if (!chatInput.trim() || isAiTyping) return;
+    const userMsg = chatInput;
+    setChatInput("");
+    setChatMessages(prev => [...prev, { role: 'user', text: userMsg }]);
+    setIsAiTyping(true);
+
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: userMsg }] }],
+          systemInstruction: { parts: [{ text: "你是一个智能校园AI助手，用亲切的口吻回答学生或老师关于校园管理、报送情况、设施维修建议等问题。回答要简洁专业。" }] }
+        })
+      });
+      const data = await response.json();
+      const aiText = data.candidates?.[0]?.content?.parts?.[0]?.text || "抱歉，由于系统繁忙，我暂时无法回答。";
+      setChatMessages(prev => [...prev, { role: 'ai', text: aiText }]);
+    } catch (err) {
+      setChatMessages(prev => [...prev, { role: 'ai', text: "网络连接异常，请稍后再试。" }]);
+    } finally {
+      setIsAiTyping(false);
+    }
+  };
+
+  const runAiAggregation = async () => {
+    if (reports.length === 0 || isAnalyzing) return;
+    setIsAnalyzing(true);
+    setAiInsight("正在深度聚合数据...");
+    const reportTexts = reports.slice(0, 20).map(r => `[${r.location}] ${r.content}`).join('\n');
+    
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: reportTexts }] }],
+          systemInstruction: { parts: [{ text: "你是一个数据分析专家。请分析报送数据并总结：1. 报送频率最高的地点。2. 主要集中的问题类型。注意：严禁给出任何改进建议或管理措施。仅陈述客观分析结果。" }] }
+        })
+      });
+      const data = await response.json();
+      setAiInsight(data.candidates?.[0]?.content?.parts?.[0]?.text || "暂无深度分析结果。");
+    } catch (err) {
+      setAiInsight("分析任务超时，请重试。");
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  // --- 渲染界面 ---
+
+  if (!currentUserInfo) {
+    return (
+      <div className="min-h-screen bg-[#0f172a] flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-[#1e293b] rounded-3xl border border-blue-500/20 p-8 shadow-2xl">
+          <div className="text-center mb-8">
+            <div className="w-16 h-16 bg-blue-600 rounded-2xl flex items-center justify-center mx-auto mb-4 shadow-lg shadow-blue-500/30">
+              <ShieldCheck className="text-white w-10 h-10" />
+            </div>
+            <h1 className="text-2xl font-bold text-white mb-2">智慧校园监测站</h1>
+            <p className="text-blue-300/60 text-sm">请输入学号/工号访问系统</p>
+          </div>
+          <form onSubmit={handleLogin} className="space-y-6">
+            <div>
+              <label className="text-xs font-semibold text-blue-400 uppercase mb-2 block ml-1">User ID</label>
+              <div className="relative">
+                <User className="absolute left-4 top-1/2 -translate-y-1/2 text-blue-400 w-5 h-5" />
+                <input 
+                  type="text" value={loginId} onChange={(e) => setLoginId(e.target.value)}
+                  placeholder="账号 (如: 001 或 000)"
+                  className="w-full bg-[#0f172a] border border-blue-500/30 rounded-xl py-4 pl-12 pr-4 text-white focus:outline-none focus:border-blue-500 transition-all"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-blue-400 uppercase mb-2 block ml-1">Password</label>
+              <div className="relative">
+                <Lock className="absolute left-4 top-1/2 -translate-y-1/2 text-blue-400 w-5 h-5" />
+                <input 
+                  type="password" value={loginPwd} onChange={(e) => setLoginPwd(e.target.value)}
+                  placeholder="默认密码: 123456"
+                  className="w-full bg-[#0f172a] border border-blue-500/30 rounded-xl py-4 pl-12 pr-4 text-white focus:outline-none focus:border-blue-500 transition-all"
+                />
+              </div>
+            </div>
+            {loginError && <p className="text-red-400 text-center text-sm">{loginError}</p>}
+            <button className="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-4 rounded-xl shadow-lg shadow-blue-600/20 transition-all active:scale-95">
+              立即进入系统
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#020617] text-slate-200 font-sans selection:bg-blue-500/30">
+      {/* Header */}
+      <header className="h-20 bg-[#0f172a]/80 backdrop-blur-md border-b border-white/5 flex items-center justify-between px-8 sticky top-0 z-50">
+        <div className="flex items-center gap-4">
+          <div className="w-10 h-10 bg-blue-600 rounded-xl flex items-center justify-center shadow-lg shadow-blue-600/20">
+            <Cpu className="text-white w-6 h-6" />
+          </div>
+          <div>
+            <h1 className="text-lg font-bold text-white tracking-tight">智慧校园 <span className="text-blue-400">智能AI 监测站</span></h1>
+            <p className="text-[10px] text-slate-500 uppercase tracking-widest">Campus AI Integrated Monitor</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-6">
+          <div className="flex items-center gap-2 bg-[#1e293b] px-4 py-2 rounded-full border border-white/5">
+            <Clock className="w-4 h-4 text-blue-400" />
+            <span className="text-sm font-mono text-blue-100">{currentTime}</span>
+          </div>
+          <div className="flex items-center gap-3">
+            <div className="text-right">
+              <p className="text-xs font-bold text-white">{currentUserInfo.role === 'teacher' ? '管理人员' : '在校学生'}</p>
+              <p className="text-[10px] text-slate-500">ID: {currentUserInfo.id}</p>
+            </div>
+            <button onClick={handleLogout} className="p-2 hover:bg-red-500/10 rounded-full text-slate-500 hover:text-red-400 transition-colors">
+              <LogOut className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 max-w-[1600px] mx-auto">
+        
+        {/* 左侧：快速报送 */}
+        <section className="lg:col-span-3 space-y-6">
+          <div className="bg-[#0f172a] rounded-3xl p-6 border border-white/5 shadow-xl">
+            <div className="flex items-center gap-2 mb-6 text-blue-400">
+              <Sparkles className="w-5 h-5" />
+              <h2 className="font-bold">快速报送问题</h2>
+            </div>
+            
+            <div className="grid grid-cols-2 gap-2 mb-4">
+              {LOCATIONS.map(loc => (
+                <button
+                  key={loc}
+                  onClick={() => setSelectedLoc(loc)}
+                  className={`py-3 px-2 rounded-xl text-xs font-medium transition-all border ${
+                    selectedLoc === loc 
+                      ? 'bg-blue-600 border-blue-400 text-white shadow-lg shadow-blue-600/20' 
+                      : 'bg-[#1e293b] border-white/5 text-slate-400 hover:bg-[#2d3a4f]'
+                  }`}
+                >
+                  {loc}
+                </button>
+              ))}
+            </div>
+
+            {selectedLoc === "其他地方" && (
+              <input
+                type="text"
+                placeholder="请输入具体位置..."
+                value={customLoc}
+                onChange={(e) => setCustomLoc(e.target.value)}
+                className="w-full bg-[#1e293b] border border-white/5 rounded-xl p-3 mb-4 text-sm focus:outline-none focus:border-blue-500"
+              />
+            )}
+
+            <textarea
+              placeholder="请详细描述您发现的问题..."
+              value={reportContent}
+              onChange={(e) => setReportContent(e.target.value)}
+              className="w-full bg-[#1e293b] border border-white/5 rounded-2xl p-4 min-h-[120px] text-sm resize-none focus:outline-none focus:border-blue-500 mb-4"
+            />
+
+            <button
+              onClick={handleSubmit}
+              disabled={isSubmitting}
+              className="w-full bg-blue-600 hover:bg-blue-400 disabled:opacity-50 text-white font-bold py-4 rounded-2xl flex items-center justify-center gap-2 transition-all"
+            >
+              <Send className="w-4 h-4" />
+              {isSubmitting ? '提交中...' : '立即报送'}
+            </button>
+          </div>
+
+          <div className="bg-[#0f172a] rounded-3xl p-6 border border-white/5 h-[400px] flex flex-col">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2 text-blue-400">
+                <LayoutDashboard className="w-4 h-4" />
+                <h2 className="text-xs font-bold uppercase tracking-wider">实时报送动态</h2>
+              </div>
+              <span className="text-[10px] bg-blue-500/10 text-blue-400 px-2 py-0.5 rounded-full">{reports.length} 条</span>
+            </div>
+            
+            <div className="flex-1 overflow-y-auto pr-2 space-y-3 custom-scrollbar">
+              {reports.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-slate-600">
+                  <Cpu className="w-12 h-12 mb-2 opacity-20" />
+                  <p className="text-xs">INITIALIZING DATA...</p>
+                </div>
+              ) : (
+                reports.map(r => (
+                  <div key={r.id} className="bg-[#1e293b] rounded-2xl p-4 border border-white/5 group relative">
+                    <div className="flex items-start justify-between mb-2">
+                      <span className="text-[10px] font-bold text-blue-400 bg-blue-400/5 px-2 py-0.5 rounded-md">
+                        {r.location}
+                      </span>
+                      <span className="text-[10px] text-slate-500">
+                        {r.timestamp?.toDate().toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'})}
+                      </span>
+                    </div>
+                    <p className="text-sm text-slate-300 leading-relaxed mb-2">{r.content}</p>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] text-slate-500 italic">User: {r.authorId}</span>
+                      {(currentUserInfo.role === 'teacher' || currentUserInfo.id === r.authorId) && (
+                        <button onClick={() => handleDelete(r.id, r.authorId)} className="text-red-400/0 group-hover:text-red-400 transition-all p-1">
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* 中间：AI 分析 */}
+        <section className="lg:col-span-5 flex flex-col gap-6">
+          <div className="bg-[#0f172a] rounded-[2rem] p-8 border border-white/5 flex-1 shadow-2xl relative overflow-hidden">
+            <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-blue-500 to-transparent opacity-30"></div>
+            
+            <div className="flex items-center justify-between mb-8">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 bg-blue-500/10 rounded-2xl flex items-center justify-center">
+                  <Cpu className="text-blue-400 w-6 h-6" />
+                </div>
+                <div>
+                  <h2 className="text-xl font-bold text-white">热点智能透视</h2>
+                  <p className="text-xs text-slate-500">基于大模型进行多维语义聚合分析</p>
+                </div>
+              </div>
+              <button 
+                onClick={runAiAggregation}
+                disabled={isAnalyzing}
+                className="bg-blue-600/10 hover:bg-blue-600/20 text-blue-400 border border-blue-500/20 px-6 py-2 rounded-full text-sm font-bold flex items-center gap-2 transition-all active:scale-95"
+              >
+                <Sparkles className="w-4 h-4" />
+                {isAnalyzing ? '正在透视...' : '智能热点聚合'}
+              </button>
+            </div>
+
+            <div className="bg-[#020617] rounded-3xl p-8 border border-white/5 min-h-[400px] relative">
+              <div className="flex items-center gap-2 mb-6">
+                <div className="w-1.5 h-6 bg-blue-500 rounded-full"></div>
+                <h3 className="text-blue-400 font-bold italic tracking-tighter"># 设施维修聚合分析</h3>
+                <span className="ml-auto text-[10px] text-slate-500 bg-white/5 px-3 py-1 rounded-full uppercase">分析完成</span>
+              </div>
+              
+              {aiInsight ? (
+                <div className="text-slate-300 leading-loose text-lg whitespace-pre-wrap animate-in fade-in slide-in-from-bottom-4 duration-1000">
+                  {aiInsight}
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center h-[300px] text-slate-500 text-center">
+                  <Cpu className={`w-16 h-16 mb-4 opacity-10 ${isAnalyzing ? 'animate-pulse' : ''}`} />
+                  <p className="text-lg max-w-xs">系统正在检测您最近的报送记录。点击上方“智能热点聚合”，AI 将为您生成更详细的图表报告。</p>
+                  {reports.length === 0 && <p className="mt-4 text-red-400/60 text-sm">暂无报送记录，无法进行分析报告。</p>}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* 右侧：AI 助手 */}
+        <section className="lg:col-span-4 bg-[#0f172a] rounded-[2rem] border border-white/5 flex flex-col shadow-2xl overflow-hidden">
+          <div className="p-6 border-b border-white/5 flex items-center justify-between bg-white/2">
+            <div className="flex items-center gap-3">
+              <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse shadow-[0_0_10px_rgba(34,197,94,0.5)]"></div>
+              <h2 className="font-bold text-white tracking-wide">校园智能助手</h2>
+            </div>
+            <div className="bg-blue-500/10 p-2 rounded-lg">
+              <MessageCircle className="w-4 h-4 text-blue-400" />
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-6 space-y-6 custom-scrollbar">
+            {chatMessages.map((msg, i) => (
+              <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} animate-in fade-in slide-in-from-bottom-2`}>
+                <div className={`max-w-[85%] rounded-[1.5rem] p-4 text-sm leading-relaxed shadow-sm ${
+                  msg.role === 'user' 
+                    ? 'bg-blue-600 text-white rounded-tr-none' 
+                    : 'bg-[#1e293b] text-slate-200 border border-white/5 rounded-tl-none'
+                }`}>
+                  {msg.text}
+                </div>
+              </div>
+            ))}
+            {isAiTyping && (
+              <div className="flex justify-start">
+                <div className="bg-[#1e293b] rounded-[1.5rem] rounded-tl-none p-4 border border-white/5">
+                  <div className="flex gap-1">
+                    <div className="w-1.5 h-1.5 bg-blue-400 rounded-full animate-bounce"></div>
+                    <div className="w-1.5 h-1.5 bg-blue-400 rounded-full animate-bounce [animation-delay:0.2s]"></div>
+                    <div className="w-1.5 h-1.5 bg-blue-400 rounded-full animate-bounce [animation-delay:0.4s]"></div>
+                  </div>
+                </div>
+              </div>
+            )}
+            <div ref={chatEndRef} />
+          </div>
+
+          <form onSubmit={handleChat} className="p-6 bg-white/2 border-t border-white/5">
+            <div className="relative group">
+              <div className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500 group-focus-within:text-blue-400 transition-colors">
+                <Mic className="w-5 h-5" />
+              </div>
+              <input 
+                type="text" 
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="输入或语音咨询 AI..."
+                className="w-full bg-[#1e293b] border border-white/5 rounded-2xl py-4 pl-12 pr-16 text-sm focus:outline-none focus:border-blue-500 transition-all shadow-inner"
+              />
+              <button className="absolute right-2 top-1/2 -translate-y-1/2 w-10 h-10 bg-blue-600 hover:bg-blue-500 rounded-xl flex items-center justify-center text-white transition-all active:scale-90 shadow-lg shadow-blue-600/20">
+                <ArrowRight className="w-5 h-5" />
+              </button>
+            </div>
+          </form>
+        </section>
+      </main>
+
+      <style>{`
+        .custom-scrollbar::-webkit-scrollbar { width: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 10px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #334155; }
+      `}</style>
+    </div>
+  );
+}
